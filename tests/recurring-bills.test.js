@@ -64,7 +64,35 @@ test("Apply Monthly Bills in present month updates default_amount and present/fu
   assert.equal(db.expenses.find((e) => e.id === 7).amount, 65);
 });
 
-test("Apply Monthly Bills in a new future month inserts target entry, updates default_amount and existing present/future entries, leaves past untouched", () => {
+test("Apply Monthly Bills in a future month (e.g. Jan 2027) updates from that month onward without changing Dec 2026 or past months", () => {
+  const db = makeSampleDb();
+  const initialCount = db.expenses.length;
+
+  const res = applyMonthlyBillsToDb(db, {
+    year: 2027,
+    month: 1,
+    presentYearMonth: "2026-12",
+    selections: [
+      { templateId: 1, checked: true, amount: 68.5 },
+    ],
+  });
+
+  assert.equal(res.inserted, 0);
+  assert.equal(res.templatesUpdated, 1);
+  assert.equal(res.updatedInTarget, 1); // 2027-01
+  assert.equal(res.updatedInOtherMonths, 1); // 2027-02
+  assert.equal(db.expenses.length, initialCount, "should not create duplicate entries");
+  assert.equal(db.recurring_templates.find((t) => t.id === 1).default_amount, 68.5);
+
+  // Jan 2027 and later updated
+  assert.equal(db.expenses.find((e) => e.id === 6).amount, 68.5);
+  assert.equal(db.expenses.find((e) => e.id === 7).amount, 68.5);
+  // Dec 2026 (earlier than Jan 2027) and Nov 2026 (past) untouched
+  assert.equal(db.expenses.find((e) => e.id === 3).amount, 52);
+  assert.equal(db.expenses.find((e) => e.id === 1).amount, 52);
+});
+
+test("Apply Monthly Bills in a brand-new future month inserts target entry and updates default_amount without altering earlier months", () => {
   const db = makeSampleDb();
 
   const res = applyMonthlyBillsToDb(db, {
@@ -72,25 +100,24 @@ test("Apply Monthly Bills in a new future month inserts target entry, updates de
     month: 3,
     presentYearMonth: "2026-12",
     selections: [
-      { templateId: 1, checked: true, amount: 68.5 },
+      { templateId: 1, checked: true, amount: 72 },
     ],
   });
 
   assert.equal(res.inserted, 1);
   assert.equal(res.templatesUpdated, 1);
-  assert.equal(res.updatedInOtherMonths, 3); // 2026-12, 2027-01, 2027-02
-  assert.equal(db.recurring_templates.find((t) => t.id === 1).default_amount, 68.5);
+  assert.equal(res.updatedInOtherMonths, 0);
+  assert.equal(db.recurring_templates.find((t) => t.id === 1).default_amount, 72);
 
   const marEntries = db.expenses.filter((e) => e.expense_date.startsWith("2027-03") && e.item.toLowerCase() === "xfinity");
   assert.equal(marEntries.length, 1);
-  assert.equal(marEntries[0].amount, 68.5);
+  assert.equal(marEntries[0].amount, 72);
   assert.equal(marEntries[0].is_recurring, 1);
 
-  // Present & earlier future months updated
-  assert.equal(db.expenses.find((e) => e.id === 3).amount, 68.5);
-  assert.equal(db.expenses.find((e) => e.id === 6).amount, 68.5);
-  assert.equal(db.expenses.find((e) => e.id === 7).amount, 68.5);
-  // Past month untouched
+  // Earlier months untouched
+  assert.equal(db.expenses.find((e) => e.id === 7).amount, 52);
+  assert.equal(db.expenses.find((e) => e.id === 6).amount, 52);
+  assert.equal(db.expenses.find((e) => e.id === 3).amount, 52);
   assert.equal(db.expenses.find((e) => e.id === 1).amount, 52);
 });
 
@@ -215,9 +242,10 @@ test("New Recurring Bill does not backfill past or existing months", () => {
   assert.equal(db.expenses.length, initialCount);
 });
 
-test("index.html bumps asset version query strings to v=4", () => {
+test("index.html bumps asset version query strings to v=5 and uses Save & Apply Bills button", () => {
   const html = fs.readFileSync(path.join(__dirname, "..", "index.html"), "utf8");
-  assert.match(html, /\.\/style\.css\?v=4/);
-  assert.match(html, /\.\/app\.js\?v=4/);
-  assert.doesNotMatch(html, /\?v=3/);
+  assert.match(html, /\.\/style\.css\?v=5/);
+  assert.match(html, /\.\/app\.js\?v=5/);
+  assert.doesNotMatch(html, /\?v=4/);
+  assert.match(html, /Save &amp; Apply Bills/);
 });

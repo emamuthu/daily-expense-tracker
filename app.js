@@ -1177,6 +1177,7 @@ function applyMonthlyBillsToDb(
 ) {
   const targetYM = formatYearMonth(year, month);
   const isPastMonth = targetYM < presentYearMonth;
+  const effectiveStartYM = isPastMonth ? presentYearMonth : targetYM;
   const maxDay = new Date(year, month, 0).getDate();
 
   let inserted = 0;
@@ -1209,7 +1210,7 @@ function applyMonthlyBillsToDb(
         item: tpl.item,
         category: tpl.category,
         amount: amt,
-        startYearMonth: presentYearMonth,
+        startYearMonth: effectiveStartYM,
       });
       const updatedTargetInProp = !isPastMonth ? targetEntries.length : 0;
       updatedInTarget += updatedTargetInProp;
@@ -1323,7 +1324,7 @@ function openApplyBillsModal() {
   if (subtitleEl) {
     subtitleEl.textContent = isPastMonth
       ? "Past months are not backfilled. Editing an amount here updates the default bill and present/future months only."
-      : "Editing a bill amount updates its default and applies to present & future months without duplicates.";
+      : `Editing a bill amount updates its default and applies from ${MONTHS[state.curMonth - 1]} ${state.curYear} onward without duplicates.`;
   }
 
   const list = $("apply-bills-list");

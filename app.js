@@ -204,8 +204,8 @@ async function saveEncryptedVaultToGitHub(vaultObj) {
 }
 
 const state = {
-  owner: localStorage.getItem(STORAGE_OWNER_KEY) || "emamuthu",
-  token: localStorage.getItem(STORAGE_TOKEN_KEY) || "",
+  owner: (typeof localStorage !== "undefined" && localStorage.getItem(STORAGE_OWNER_KEY)) || "emamuthu",
+  token: (typeof localStorage !== "undefined" && localStorage.getItem(STORAGE_TOKEN_KEY)) || "",
   sha: null,
   db: { next_id: 1, next_template_id: 1, expenses: [], recurring_templates: [] },
   curYear: new Date().getFullYear(),
@@ -1127,27 +1127,225 @@ async function handleDeleteExpense() {
   }
 }
 
+/* -------------------- Recurring Bill Helpers -------------------- */
+
+function formatYearMonth(year, month) {
+  return `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}`;
+}
+
+function getPresentYearMonth(now = new Date()) {
+  return formatYearMonth(now.getFullYear(), now.getMonth() + 1);
+}
+
+function normalizeItemName(name) {
+  return String(name || "").trim().toLowerCase();
+}
+
+function roundCurrency(value) {
+  return Math.round((Number(value) || 0) * 100) / 100;
+}
+
+function propagateRecurringBillAmount(db, { item, previousItem, category, amount, startYearMonth }) {
+  const targetNames = new Set([normalizeItemName(item)]);
+  if (previousItem) targetNames.add(normalizeItemName(previousItem));
+  targetNames.delete("");
+  if (!targetNames.size || !startYearMonth) return { updatedCount: 0, updatedMonths: [] };
+
+  const roundedAmt = roundCurrency(amount);
+  const updatedMonths = new Set();
+  let updatedCount = 0;
+
+  for (const exp of db.expenses || []) {
+    if (Number(exp.is_recurring) !== 1) continue;
+    const expYM = String(exp.expense_date || "").slice(0, 7);
+    if (!expYM || expYM < startYearMonth) continue;
+    if (!targetNames.has(normalizeItemName(exp.item))) continue;
+
+    exp.amount = roundedAmt;
+    if (item) exp.item = item;
+    if (category) exp.category = category;
+    updatedCount += 1;
+    updatedMonths.add(expYM);
+  }
+
+  return { updatedCount, updatedMonths: [...updatedMonths].sort() };
+}
+
+function applyMonthlyBillsToDb(
+  db,
+  { year, month, selections, presentYearMonth = getPresentYearMonth(), nowIso = new Date().toISOString().slice(0, 19) }
+) {
+  const targetYM = formatYearMonth(year, month);
+  const isPastMonth = targetYM < presentYearMonth;
+  const maxDay = new Date(year, month, 0).getDate();
+
+  let inserted = 0;
+  let updatedInTarget = 0;
+  let updatedInOtherMonths = 0;
+  let templatesUpdated = 0;
+  let skippedPast = 0;
+
+  for (const sel of selections || []) {
+    if (!sel.checked) continue;
+    const tpl = (db.recurring_templates || []).find((t) => Number(t.id) === Number(sel.templateId));
+    if (!tpl) continue;
+
+    const amt = roundCurrency(sel.amount);
+    if (amt <= 0) continue;
+
+    const amountChanged = amt !== roundCurrency(tpl.default_amount);
+    const normName = normalizeItemName(tpl.item);
+    const targetEntries = (db.expenses || []).filter(
+      (e) =>
+        Number(e.is_recurring) === 1 &&
+        String(e.expense_date || "").slice(0, 7) === targetYM &&
+        normalizeItemName(e.item) === normName
+    );
+
+    if (amountChanged) {
+      tpl.default_amount = amt;
+      templatesUpdated += 1;
+      const prop = propagateRecurringBillAmount(db, {
+        item: tpl.item,
+        category: tpl.category,
+        amount: amt,
+        startYearMonth: presentYearMonth,
+      });
+      const updatedTargetInProp = !isPastMonth ? targetEntries.length : 0;
+      updatedInTarget += updatedTargetInProp;
+      updatedInOtherMonths += Math.max(0, prop.updatedCount - updatedTargetInProp);
+    }
+
+    if (isPastMonth) {
+      if (!amountChanged) skippedPast += 1;
+      continue;
+    }
+
+    if (targetEntries.length > 0) {
+      if (!amountChanged) {
+        for (const entry of targetEntries) {
+          entry.amount = amt;
+          entry.category = tpl.category;
+          updatedInTarget += 1;
+        }
+      }
+    } else {
+      const day = Math.max(1, Math.min(maxDay, Number(tpl.day_of_month || 1)));
+      const dt = `${targetYM}-${String(day).padStart(2, "0")}`;
+      db.expenses.push({
+        id: db.next_id++,
+        expense_date: dt,
+        item: tpl.item,
+        category: tpl.category,
+        amount: amt,
+        is_recurring: 1,
+        notes: "",
+        created_at: nowIso,
+      });
+      inserted += 1;
+    }
+  }
+
+  return {
+    inserted,
+    updatedInTarget,
+    updatedInOtherMonths,
+    templatesUpdated,
+    skippedPast,
+    isPastMonth,
+    totalAffected: inserted + updatedInTarget + updatedInOtherMonths + templatesUpdated,
+  };
+}
+
+function saveRecurringTemplateInDb(
+  db,
+  { id, item, default_amount, category, day_of_month, presentYearMonth = getPresentYearMonth() }
+) {
+  const numId = Number(id || 0);
+  const existingIdx = numId ? (db.recurring_templates || []).findIndex((t) => Number(t.id) === numId) : -1;
+  const existingTpl = existingIdx !== -1 ? db.recurring_templates[existingIdx] : null;
+
+  const entry = {
+    id: numId || db.next_template_id++,
+    item: String(item || "").trim(),
+    default_amount: roundCurrency(default_amount),
+    category: String(category || "Bills & Subscriptions"),
+    day_of_month: parseInt(day_of_month, 10) || 1,
+    active: existingTpl ? Number(existingTpl.active) : 1,
+  };
+
+  let updatedCount = 0;
+  let updatedMonths = [];
+
+  if (existingTpl) {
+    const amountChanged = entry.default_amount !== roundCurrency(existingTpl.default_amount);
+    const nameChanged = normalizeItemName(entry.item) !== normalizeItemName(existingTpl.item);
+    const categoryChanged = entry.category !== existingTpl.category;
+    db.recurring_templates[existingIdx] = entry;
+
+    if (amountChanged || nameChanged || categoryChanged) {
+      const prop = propagateRecurringBillAmount(db, {
+        item: entry.item,
+        previousItem: existingTpl.item,
+        category: entry.category,
+        amount: entry.default_amount,
+        startYearMonth: presentYearMonth,
+      });
+      updatedCount = prop.updatedCount;
+      updatedMonths = prop.updatedMonths;
+    }
+  } else {
+    db.recurring_templates.push(entry);
+  }
+
+  return { entry, updatedCount, updatedMonths };
+}
+
 /* -------------------- Modals: Apply Monthly Bills -------------------- */
 
 function openApplyBillsModal() {
   const activeTemplates = state.db.recurring_templates
     .filter((t) => Number(t.active) === 1)
     .sort((a, b) => b.default_amount - a.default_amount);
-  const existingNames = new Set(state.monthItems.map((i) => i.item.toLowerCase()));
+  const targetYM = formatYearMonth(state.curYear, state.curMonth);
+  const isPastMonth = targetYM < getPresentYearMonth();
+
+  const existingByName = new Map();
+  for (const exp of state.db.expenses) {
+    if (Number(exp.is_recurring) !== 1) continue;
+    if (String(exp.expense_date || "").slice(0, 7) !== targetYM) continue;
+    const key = normalizeItemName(exp.item);
+    if (!existingByName.has(key)) existingByName.set(key, exp);
+  }
 
   $("apply-bills-title").textContent = `Apply Monthly Bills — ${MONTHS[state.curMonth - 1]} ${state.curYear}`;
+  const subtitleEl = $("apply-bills-subtitle");
+  if (subtitleEl) {
+    subtitleEl.textContent = isPastMonth
+      ? "Past months are not backfilled. Editing an amount here updates the default bill and present/future months only."
+      : "Editing a bill amount updates its default and applies to present & future months without duplicates.";
+  }
+
   const list = $("apply-bills-list");
   list.innerHTML = activeTemplates
     .map((t, idx) => {
-      const alreadyExists = existingNames.has(t.item.toLowerCase());
+      const existing = existingByName.get(normalizeItemName(t.item));
+      const alreadyExists = Boolean(existing);
+      const initialAmt = existing ? Number(existing.amount) : Number(t.default_amount);
+      const checkedAttr = !alreadyExists && !isPastMonth ? "checked" : "";
+      const metaStatus = alreadyExists
+        ? " &middot; Already in this month"
+        : isPastMonth
+          ? " &middot; Past month (not backfilled)"
+          : "";
       return `
         <div class="apply-row">
-          <input type="checkbox" class="ab-check" data-idx="${idx}" ${alreadyExists ? "" : "checked"} />
+          <input type="checkbox" class="ab-check" data-idx="${idx}" ${checkedAttr} />
           <div>
             <strong>${esc(t.item)}</strong>
-            <div class="muted-sm">${esc(t.category)} ${alreadyExists ? " &middot; Already in this month" : ""}</div>
+            <div class="muted-sm">${esc(t.category)}${metaStatus}</div>
           </div>
-          <input type="number" step="0.01" class="ab-amt" data-idx="${idx}" value="${t.default_amount}" />
+          <input type="number" step="0.01" class="ab-amt" data-idx="${idx}" data-initial="${initialAmt}" value="${initialAmt}" />
         </div>
       `;
     })
@@ -1165,7 +1363,18 @@ function openApplyBillsModal() {
     });
     $("apply-bills-total").textContent = `${cnt} bills selected (${fmtMoney(sum)})`;
   };
-  list.oninput = updateTotal;
+  list.oninput = (ev) => {
+    if (ev.target && ev.target.classList.contains("ab-amt")) {
+      const idx = ev.target.dataset.idx;
+      const initial = roundCurrency(ev.target.dataset.initial);
+      const current = roundCurrency(ev.target.value);
+      if (current > 0 && current !== initial) {
+        const chk = list.querySelector(`.ab-check[data-idx="${idx}"]`);
+        if (chk) chk.checked = true;
+      }
+    }
+    updateTotal();
+  };
   list.onchange = updateTotal;
   updateTotal();
   state._activeTemplatesForApply = activeTemplates;
@@ -1175,42 +1384,46 @@ function openApplyBillsModal() {
 async function handleConfirmApplyBills() {
   const list = $("apply-bills-list");
   const activeTemplates = state._activeTemplatesForApply || [];
-  const maxDay = new Date(state.curYear, state.curMonth, 0).getDate();
-  const nowIso = new Date().toISOString().slice(0, 19);
-  let inserted = 0;
+  const selections = [];
 
   list.querySelectorAll(".ab-check").forEach((chk) => {
-    if (!chk.checked) return;
     const idx = Number(chk.dataset.idx);
     const tpl = activeTemplates[idx];
-    const amt = Math.round((parseFloat(list.querySelector(`.ab-amt[data-idx="${idx}"]`).value) || 0) * 100) / 100;
-    if (amt > 0) {
-      const day = Math.max(1, Math.min(maxDay, Number(tpl.day_of_month || 1)));
-      const dt = `${String(state.curYear).padStart(4, "0")}-${String(state.curMonth).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
-      state.db.expenses.push({
-        id: state.db.next_id++,
-        expense_date: dt,
-        item: tpl.item,
-        category: tpl.category,
-        amount: amt,
-        is_recurring: 1,
-        notes: "",
-        created_at: nowIso,
-      });
-      inserted += 1;
-    }
+    if (!tpl) return;
+    const amtInput = list.querySelector(`.ab-amt[data-idx="${idx}"]`);
+    selections.push({
+      templateId: tpl.id,
+      checked: chk.checked,
+      amount: parseFloat(amtInput ? amtInput.value : 0) || 0,
+    });
   });
 
-  if (!inserted) {
-    showToast("No bills selected");
+  const result = applyMonthlyBillsToDb(state.db, {
+    year: state.curYear,
+    month: state.curMonth,
+    selections,
+  });
+
+  if (!result.totalAffected) {
+    if (result.isPastMonth && result.skippedPast > 0) {
+      showToast("Past months are not backfilled — edit an amount to update present & future months");
+    } else {
+      showToast("No bills selected");
+    }
     return;
   }
 
   $("apply-bills-modal").classList.add("hidden");
-  loadMonthView();
+  refreshCurrentView();
+  const updatedTotal = result.updatedInTarget + result.updatedInOtherMonths;
+  const parts = [];
+  if (result.inserted) parts.push(`${result.inserted} added`);
+  if (updatedTotal) parts.push(`${updatedTotal} updated`);
+  if (!parts.length && result.templatesUpdated) parts.push(`${result.templatesUpdated} defaults updated`);
+  const summary = parts.join(", ");
   try {
-    await saveDatabaseToGitHub(`Apply ${inserted} monthly bills for ${state.curYear}-${state.curMonth}`);
-    showToast(`Added ${inserted} monthly bills & synced`);
+    await saveDatabaseToGitHub(`Apply monthly bills (${summary}) for ${formatYearMonth(state.curYear, state.curMonth)}`);
+    showToast(`Bills applied (${summary}) & synced`);
   } catch (err) {
     showToast(err.message);
   }
@@ -1231,26 +1444,25 @@ function openTemplateModal(tpl = null) {
 
 async function handleSaveTemplate(e) {
   e.preventDefault();
-  const id = Number($("tpl-id").value || 0);
-  const entry = {
-    id: id || state.db.next_template_id++,
+  const { entry, updatedCount } = saveRecurringTemplateInDb(state.db, {
+    id: Number($("tpl-id").value || 0),
     item: $("tpl-item").value.trim(),
-    default_amount: Math.round(parseFloat($("tpl-amount").value) * 100) / 100,
+    default_amount: parseFloat($("tpl-amount").value),
     category: $("tpl-category").value,
     day_of_month: parseInt($("tpl-day").value, 10) || 1,
-    active: 1,
-  };
-  if (id) {
-    const idx = state.db.recurring_templates.findIndex((t) => Number(t.id) === id);
-    if (idx !== -1) state.db.recurring_templates[idx] = entry;
-  } else {
-    state.db.recurring_templates.push(entry);
-  }
+  });
   $("template-modal").classList.add("hidden");
-  loadManageView();
+  refreshCurrentView();
   try {
-    await saveDatabaseToGitHub(`Save recurring template ${entry.item}`);
-    showToast("Recurring bill saved to GitHub");
+    const commitMsg = updatedCount
+      ? `Save recurring template ${entry.item} (updated ${updatedCount} present/future entries)`
+      : `Save recurring template ${entry.item}`;
+    await saveDatabaseToGitHub(commitMsg);
+    showToast(
+      updatedCount
+        ? `Recurring bill saved & updated ${updatedCount} present/future entries`
+        : "Recurring bill saved to GitHub"
+    );
   } catch (err) {
     showToast(err.message);
   }
@@ -1261,7 +1473,7 @@ async function handleDeleteTemplate() {
   if (!id || !confirm("Delete this recurring bill template?")) return;
   state.db.recurring_templates = state.db.recurring_templates.filter((t) => Number(t.id) !== id);
   $("template-modal").classList.add("hidden");
-  loadManageView();
+  refreshCurrentView();
   await saveDatabaseToGitHub("Delete recurring template");
   showToast("Template deleted");
 }
@@ -1285,6 +1497,7 @@ function refreshCurrentView() {
   if (state.activeView === "manage") loadManageView();
 }
 
+if (typeof document !== "undefined") {
 document.addEventListener("DOMContentLoaded", () => {
   document.querySelectorAll("[data-view]").forEach((btn) => {
     btn.addEventListener("click", () => switchView(btn.dataset.view));
@@ -1510,3 +1723,16 @@ document.addEventListener("DOMContentLoaded", () => {
 
   boot();
 });
+}
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = {
+    formatYearMonth,
+    getPresentYearMonth,
+    normalizeItemName,
+    roundCurrency,
+    propagateRecurringBillAmount,
+    applyMonthlyBillsToDb,
+    saveRecurringTemplateInDb,
+  };
+}

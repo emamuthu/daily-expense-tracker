@@ -10,7 +10,7 @@
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" href="./icon.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="./icon.svg" />
-  <link rel="stylesheet" href="./style.css?v=3" />
+  <link rel="stylesheet" href="./style.css?v=4" />
 </head>
 <body>
   <!-- Password Auth Gate -->
@@ -405,7 +405,7 @@
       <div class="card-header">
         <div>
           <h2 id="apply-bills-title">Apply Monthly Bills</h2>
-          <p class="muted-sm">Uncheck any bill already entered or adjust amounts before inserting.</p>
+          <p id="apply-bills-subtitle" class="muted-sm">Editing a bill amount updates its default and applies to present &amp; future months without duplicates.</p>
         </div>
         <button class="btn btn-ghost btn-sm" id="close-apply-modal">&times;</button>
       </div>
@@ -414,7 +414,7 @@
         <div class="muted-sm" id="apply-bills-total"></div>
         <div class="spacer"></div>
         <button type="button" class="btn btn-ghost" id="cancel-apply-modal">Cancel</button>
-        <button type="button" class="btn btn-primary" id="confirm-apply-bills">Add Selected Bills</button>
+        <button type="button" class="btn btn-primary" id="confirm-apply-bills">Apply Selected Bills</button>
       </div>
     </div>
   </div>
@@ -460,6 +460,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="./app.js?v=3"></script>
+  <script src="./app.js?v=4"></script>
 </body>
 </html>
